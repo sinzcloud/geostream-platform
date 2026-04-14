@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <title>Enterprise GIS RealTime Monitor</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@latest/ol.css">
+
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; font-family: Arial, sans-serif; }
+    #map { width: 100%; height: 100%; }
+
+    .panel {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      width: 340px;
+      background: rgba(255, 255, 255, 0.97);
+      padding: 14px;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+      font-size: 14px;
+    }
+
+    .panel h3 { margin: 0 0 10px 0; font-size: 16px; }
+
+    .btn {
+      width: 100%;
+      padding: 9px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      margin-top: 8px;
+      font-size: 14px;
+    }
+
+    .btn-primary { background: #1677ff; color: white; }
+    .btn-primary:hover { background: #0958d9; }
+
+    .btn-danger { background: #ff4d4f; color: white; }
+    .btn-danger:hover { background: #cf1322; }
+
+    .btn-gray { background: #f0f0f0; color: #333; }
+    .btn-gray:hover { background: #d9d9d9; }
+
+    .popup {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      background: white;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid #ddd;
+      min-width: 320px;
+      font-size: 14px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h3>实时车辆监控（企业版）</h3>
+
+  <button class="btn btn-primary" onclick="connectWs()">连接 WebSocket</button>
+  <button class="btn btn-gray" onclick="disconnectWs()">断开 WebSocket</button>
+
+  <button class="btn btn-primary" onclick="toggleFollow()">开启/关闭 跟随车辆</button>
+  <button class="btn btn-danger" onclick="clearTrack()">清空轨迹</button>
+
+  <p style="font-size:12px;color:#666;margin-top:10px;">
+    后端 WebSocket：ws://localhost:8088/ws/track<br/>
+    每秒推送一次定位数据
+  </p>
+</div>
+
+<div id="popup" class="popup">状态：未连接 WebSocket</div>
+
+<script src="https://cdn.jsdelivr.net/npm/ol@latest/dist/ol.js"></script>
+
+<script>
+  const popup = document.getElementById("popup");
+  let ws = null;
+  let followCar = true;
+
+  // ==============================
+  // Map Init
+  // ==============================
+  const osmLayer = new ol.layer.Tile({
+    source: new ol.source.OSM()
+  });
+
+  const trackSource = new ol.source.Vector();
+
+  const trackLayer = new ol.layer.Vector({
+    source: trackSource,
+    style: new ol.style.Style({
+      stroke: new ol.style.Stroke({ color: "#00aa00", width: 3 })
+    })
+  });
+
+  // Car Marker
+  const carFeature = new ol.Feature();
+  carFeature.setStyle(new ol.style.Style({
+    image: new ol.style.Circle({
+      radius: 8,
+      fill: new ol.style.Fill({ color: "#ff9900" }),
+      stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+    })
+  }));
+
+  trackSource.addFeature(carFeature);
+
+  const map = new ol.Map({
+    target: "map",
+    layers: [osmLayer, trackLayer],
+    view: new ol.View({
+      center: ol.proj.fromLonLat([139.7671, 35.6812]),
+      zoom: 13
+    })
+  });
+
+  // Track line geometry
+  let lineFeature = null;
+  let lineCoords = [];
+
+  // ==============================
+  // WebSocket Connect
+  // ==============================
+  function connectWs() {
+    if (ws) {
+      popup.innerHTML = "WebSocket 已连接";
+      return;
+    }
+
+    ws = new WebSocket("ws://localhost:8088/ws/track");
+
+    ws.onopen = () => {
+      popup.innerHTML = "<b>状态：WebSocket 已连接</b>";
+    };
+
+    ws.onclose = () => {
+      popup.innerHTML = "<b>状态：WebSocket 已断开</b>";
+      ws = null;
+    };
+
+    ws.onerror = (err) => {
+      popup.innerHTML = "<b>状态：WebSocket 错误</b>";
+      console.error(err);
+    };
+
+    ws.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+
+      const lon = data.lon;
+      const lat = data.lat;
+      const time = data.time;
+      const carId = data.carId;
+
+      const coord = ol.proj.fromLonLat([lon, lat]);
+
+      // update marker
+      carFeature.setGeometry(new ol.geom.Point(coord));
+
+      // update track coords
+      lineCoords.push(coord);
+
+      if (!lineFeature) {
+        lineFeature = new ol.Feature({
+          geometry: new ol.geom.LineString(lineCoords)
+        });
+
+        trackSource.addFeature(lineFeature);
+      } else {
+        lineFeature.getGeometry().setCoordinates(lineCoords);
+      }
+
+      if (followCar) {
+        map.getView().setCenter(coord);
+      }
+
+      popup.innerHTML = `
+        <b>车辆实时定位</b><br/>
+        车辆ID：${carId}<br/>
+        经度：${lon.toFixed(6)}<br/>
+        纬度：${lat.toFixed(6)}<br/>
+        时间戳：${time}<br/>
+        轨迹点数：${lineCoords.length}
+      `;
+    };
+  }
+
+  function disconnectWs() {
+    if (ws) {
+      ws.close();
+      ws = null;
+      popup.innerHTML = "状态：已断开 WebSocket";
+    }
+  }
+
+  function toggleFollow() {
+    followCar = !followCar;
+    popup.innerHTML = followCar ? "已开启跟随车辆" : "已关闭跟随车辆";
+  }
+
+  function clearTrack() {
+    lineCoords = [];
+    if (lineFeature) {
+      trackSource.removeFeature(lineFeature);
+      lineFeature = null;
+    }
+    popup.innerHTML = "轨迹已清空";
+  }
+</script>
+
+</body>
+</html>

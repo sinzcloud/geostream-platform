@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <title>GIS Demo - OpenLayers + GeoServer + SpringBoot</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@latest/ol.css">
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      font-family: Arial, sans-serif;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+    }
+
+    .panel {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      background: rgba(255, 255, 255, 0.95);
+      padding: 12px;
+      border-radius: 10px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      z-index: 999;
+      width: 260px;
+      font-size: 14px;
+    }
+
+    .panel h3 {
+      margin: 0 0 8px 0;
+      font-size: 16px;
+    }
+
+    .panel p {
+      margin: 6px 0;
+    }
+
+    .panel button {
+      width: 100%;
+      padding: 8px;
+      border: none;
+      border-radius: 6px;
+      cursor: pointer;
+      margin-top: 6px;
+      background: #1677ff;
+      color: white;
+      font-size: 14px;
+    }
+
+    .panel button:hover {
+      background: #0958d9;
+    }
+
+    .popup {
+      position: absolute;
+      background: white;
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid #ccc;
+      bottom: 12px;
+      left: 12px;
+      min-width: 220px;
+      font-size: 14px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      z-index: 999;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h3>GIS Demo</h3>
+  <p>✅ GeoServer WMS 图层叠加</p>
+  <p>✅ Shift + 鼠标拖拽框选查询</p>
+  <p>✅ 调用 SpringBoot bbox API</p>
+  <button onclick="clearDevices()">清除框选结果</button>
+</div>
+
+<div id="popup" class="popup">提示：按住 Shift 拖拽框选查询设备</div>
+
+<script src="https://cdn.jsdelivr.net/npm/ol@latest/dist/ol.js"></script>
+
+<script>
+  // ==============================
+  // 配置：根据你的实际地址修改
+  // ==============================
+  const GEO_SERVER_WMS = "http://localhost:8080/geoserver/gis/wms";
+  const WMS_LAYER_NAME = "gis:device";
+
+  const SPRINGBOOT_API = "http://localhost:8088/api/device";
+
+  // ==============================
+  // 底图（OpenStreetMap）
+  // ==============================
+  const osmLayer = new ol.layer.Tile({
+    source: new ol.source.OSM()
+  });
+
+  // ==============================
+  // GeoServer WMS 图层
+  // ==============================
+  const wmsLayer = new ol.layer.Tile({
+    source: new ol.source.TileWMS({
+      url: GEO_SERVER_WMS,
+      params: {
+        "LAYERS": WMS_LAYER_NAME,
+        "TILED": true
+      },
+      serverType: "geoserver",
+      transition: 0
+    })
+  });
+
+  // ==============================
+  // 框选结果展示图层（矢量）
+  // ==============================
+  const vectorSource = new ol.source.Vector();
+
+  const vectorLayer = new ol.layer.Vector({
+    source: vectorSource,
+    style: new ol.style.Style({
+      image: new ol.style.Circle({
+        radius: 7,
+        fill: new ol.style.Fill({ color: "#ff4d4f" }),
+        stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+      })
+    })
+  });
+
+  // ==============================
+  // 地图初始化
+  // ==============================
+  const map = new ol.Map({
+    target: "map",
+    layers: [osmLayer, wmsLayer, vectorLayer],
+    view: new ol.View({
+      center: ol.proj.fromLonLat([139.7671, 35.6812]), // 东京
+      zoom: 11
+    })
+  });
+
+  const popup = document.getElementById("popup");
+
+  // ==============================
+  // 清除框选结果
+  // ==============================
+  function clearDevices() {
+    vectorSource.clear();
+    popup.innerHTML = "已清除框选结果";
+  }
+
+  // ==============================
+  // Shift + Drag 框选交互
+  // ==============================
+  const dragBox = new ol.interaction.DragBox({
+    condition: ol.events.condition.shiftKeyOnly
+  });
+
+  map.addInteraction(dragBox);
+
+  dragBox.on("boxstart", () => {
+    popup.innerHTML = "框选中...";
+  });
+
+  dragBox.on("boxend", () => {
+    const extent = dragBox.getGeometry().getExtent();
+
+    // extent 是 EPSG:3857 坐标系，需要转 EPSG:4326
+    const min = ol.proj.toLonLat([extent[0], extent[1]]);
+    const max = ol.proj.toLonLat([extent[2], extent[3]]);
+
+    const minLon = min[0];
+    const minLat = min[1];
+    const maxLon = max[0];
+    const maxLat = max[1];
+
+    const url = `${SPRINGBOOT_API}/bbox?minLon=${minLon}&minLat=${minLat}&maxLon=${maxLon}&maxLat=${maxLat}`;
+
+    fetch(url)
+      .then(res => res.json())
+      .then(list => {
+        vectorSource.clear();
+
+        list.forEach(d => {
+          const feature = new ol.Feature({
+            geometry: new ol.geom.Point(ol.proj.fromLonLat([d.lon, d.lat])),
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            status: d.status
+          });
+
+          vectorSource.addFeature(feature);
+        });
+
+        popup.innerHTML = `框选查询到 <b>${list.length}</b> 个设备（红点显示）`;
+      })
+      .catch(err => {
+        popup.innerHTML = "调用 SpringBoot API 失败，请检查接口是否启动";
+        console.error(err);
+      });
+  });
+
+  // ==============================
+  // 点击矢量点位弹窗展示信息
+  // ==============================
+  map.on("singleclick", (evt) => {
+    let found = false;
+
+    map.forEachFeatureAtPixel(evt.pixel, (feature) => {
+      found = true;
+
+      popup.innerHTML = `
+        <b>设备信息</b><br/>
+        ID: ${feature.get("id")}<br/>
+        名称: ${feature.get("name")}<br/>
+        类型: ${feature.get("type")}<br/>
+        状态: ${feature.get("status")}
+      `;
+    });
+
+    if (!found) {
+      popup.innerHTML = "点击红点查看设备信息（Shift 框选查询）";
+    }
+  });
+
+</script>
+
+</body>
+</html>

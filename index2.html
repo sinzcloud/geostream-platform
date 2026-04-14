@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <title>Enterprise GIS Demo - OpenLayers + GeoServer + SpringBoot</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@latest/ol.css">
+
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      font-family: Arial, sans-serif;
+    }
+
+    #map {
+      width: 100%;
+      height: 100%;
+    }
+
+    .panel {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      width: 300px;
+      background: rgba(255, 255, 255, 0.97);
+      padding: 14px;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+      font-size: 14px;
+    }
+
+    .panel h3 {
+      margin: 0 0 10px 0;
+      font-size: 16px;
+    }
+
+    .row {
+      margin-bottom: 10px;
+    }
+
+    .row label {
+      display: block;
+      margin-bottom: 6px;
+      font-weight: bold;
+    }
+
+    .row input[type="range"] {
+      width: 100%;
+    }
+
+    .btn {
+      width: 100%;
+      padding: 9px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      margin-top: 8px;
+      font-size: 14px;
+    }
+
+    .btn-primary {
+      background: #1677ff;
+      color: white;
+    }
+
+    .btn-primary:hover {
+      background: #0958d9;
+    }
+
+    .btn-danger {
+      background: #ff4d4f;
+      color: white;
+    }
+
+    .btn-danger:hover {
+      background: #cf1322;
+    }
+
+    .btn-gray {
+      background: #f0f0f0;
+      color: #333;
+    }
+
+    .btn-gray:hover {
+      background: #d9d9d9;
+    }
+
+    .popup {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      background: white;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid #ddd;
+      min-width: 260px;
+      font-size: 14px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+    }
+
+    .hint {
+      color: #666;
+      font-size: 13px;
+      margin-top: 4px;
+    }
+
+    .small {
+      font-size: 12px;
+      color: #888;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h3>GIS 管理平台（升级版）</h3>
+
+  <div class="row">
+    <label>
+      <input type="checkbox" id="chkWms" checked />
+      GeoServer WMS 图层
+    </label>
+    <div class="hint">显示发布的 device 图层</div>
+  </div>
+
+  <div class="row">
+    <label>WMS 透明度</label>
+    <input type="range" id="opacity" min="0" max="1" step="0.1" value="1">
+  </div>
+
+  <div class="row">
+    <label>
+      <input type="checkbox" id="chkCluster" checked />
+      聚合显示（Cluster）
+    </label>
+    <div class="hint">企业常用，防止点太多卡顿</div>
+  </div>
+
+  <button class="btn btn-primary" onclick="loadAllDevices()">加载全部设备</button>
+  <button class="btn btn-gray" onclick="clearDevices()">清空设备图层</button>
+  <button class="btn btn-danger" onclick="toggleAddMode()">点击地图新增设备（开/关）</button>
+
+  <div class="small">
+    <p>操作说明：</p>
+    <p>1）Shift + 拖拽：框选查询设备</p>
+    <p>2）点击红点：查看设备信息</p>
+    <p>3）新增模式开启后：点击地图新增设备</p>
+  </div>
+</div>
+
+<div id="popup" class="popup">提示：Shift 拖拽框选查询设备</div>
+
+<script src="https://cdn.jsdelivr.net/npm/ol@latest/dist/ol.js"></script>
+
+<script>
+  // ==============================
+  // 配置（按你的实际地址修改）
+  // ==============================
+  const GEO_SERVER_WMS = "http://localhost:8080/geoserver/gis/wms";
+  const WMS_LAYER_NAME = "gis:device";
+
+  const SPRINGBOOT_API = "http://localhost:8088/api/device";
+
+  // ==============================
+  // 全局状态
+  // ==============================
+  let addMode = false;
+
+  const popup = document.getElementById("popup");
+
+  // ==============================
+  // 底图（OSM）
+  // ==============================
+  const osmLayer = new ol.layer.Tile({
+    source: new ol.source.OSM()
+  });
+
+  // ==============================
+  // GeoServer WMS 图层
+  // ==============================
+  const wmsLayer = new ol.layer.Tile({
+    source: new ol.source.TileWMS({
+      url: GEO_SERVER_WMS,
+      params: {
+        "LAYERS": WMS_LAYER_NAME,
+        "TILED": true
+      },
+      serverType: "geoserver",
+      transition: 0
+    })
+  });
+
+  // ==============================
+  // 设备矢量层（原始数据源）
+  // ==============================
+  const vectorSource = new ol.source.Vector();
+
+  // ==============================
+  // 聚合数据源
+  // ==============================
+  const clusterSource = new ol.source.Cluster({
+    distance: 40,
+    source: vectorSource
+  });
+
+  // ==============================
+  // 聚合样式
+  // ==============================
+  function clusterStyle(feature) {
+    const size = feature.get("features").length;
+
+    // 单个点：红色圆点
+    if (size === 1) {
+      return new ol.style.Style({
+        image: new ol.style.Circle({
+          radius: 7,
+          fill: new ol.style.Fill({ color: "#ff4d4f" }),
+          stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+        })
+      });
+    }
+
+    // 多点聚合：蓝色圆点 + 数量
+    return new ol.style.Style({
+      image: new ol.style.Circle({
+        radius: 12,
+        fill: new ol.style.Fill({ color: "#1677ff" }),
+        stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+      }),
+      text: new ol.style.Text({
+        text: size.toString(),
+        fill: new ol.style.Fill({ color: "#ffffff" })
+      })
+    });
+  }
+
+  // ==============================
+  // 矢量图层（默认启用聚合）
+  // ==============================
+  const deviceLayer = new ol.layer.Vector({
+    source: clusterSource,
+    style: clusterStyle
+  });
+
+  // ==============================
+  // 地图初始化
+  // ==============================
+  const map = new ol.Map({
+    target: "map",
+    layers: [osmLayer, wmsLayer, deviceLayer],
+    view: new ol.View({
+      center: ol.proj.fromLonLat([139.7671, 35.6812]),
+      zoom: 11
+    })
+  });
+
+  // ==============================
+  // UI 绑定
+  // ==============================
+  document.getElementById("chkWms").addEventListener("change", (e) => {
+    wmsLayer.setVisible(e.target.checked);
+  });
+
+  document.getElementById("opacity").addEventListener("input", (e) => {
+    wmsLayer.setOpacity(parseFloat(e.target.value));
+  });
+
+  document.getElementById("chkCluster").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      deviceLayer.setSource(clusterSource);
+      popup.innerHTML = "已开启聚合显示";
+    } else {
+      deviceLayer.setSource(vectorSource);
+      popup.innerHTML = "已关闭聚合显示";
+    }
+  });
+
+  // ==============================
+  // 清空设备图层
+  // ==============================
+  function clearDevices() {
+    vectorSource.clear();
+    popup.innerHTML = "已清空设备图层";
+  }
+
+  // ==============================
+  // 加载全部设备（调用 SpringBoot /list）
+  // ==============================
+  function loadAllDevices() {
+    fetch(`${SPRINGBOOT_API}/list`)
+      .then(res => res.json())
+      .then(list => {
+        vectorSource.clear();
+
+        list.forEach(d => {
+          const f = new ol.Feature({
+            geometry: new ol.geom.Point(ol.proj.fromLonLat([d.lon, d.lat])),
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            status: d.status
+          });
+          vectorSource.addFeature(f);
+        });
+
+        popup.innerHTML = `加载成功：共 <b>${list.length}</b> 个设备`;
+      })
+      .catch(err => {
+        popup.innerHTML = "加载失败：SpringBoot API 不可用";
+        console.error(err);
+      });
+  }
+
+  // ==============================
+  // Shift + Drag 框选查询 bbox
+  // ==============================
+  const dragBox = new ol.interaction.DragBox({
+    condition: ol.events.condition.shiftKeyOnly
+  });
+
+  map.addInteraction(dragBox);
+
+  dragBox.on("boxstart", () => {
+    popup.innerHTML = "框选中...";
+  });
+
+  dragBox.on("boxend", () => {
+    const extent = dragBox.getGeometry().getExtent();
+
+    const min = ol.proj.toLonLat([extent[0], extent[1]]);
+    const max = ol.proj.toLonLat([extent[2], extent[3]]);
+
+    const url = `${SPRINGBOOT_API}/bbox?minLon=${min[0]}&minLat=${min[1]}&maxLon=${max[0]}&maxLat=${max[1]}`;
+
+    fetch(url)
+      .then(res => res.json())
+      .then(list => {
+        vectorSource.clear();
+
+        list.forEach(d => {
+          const f = new ol.Feature({
+            geometry: new ol.geom.Point(ol.proj.fromLonLat([d.lon, d.lat])),
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            status: d.status
+          });
+          vectorSource.addFeature(f);
+        });
+
+        popup.innerHTML = `框选查询到 <b>${list.length}</b> 个设备`;
+      })
+      .catch(err => {
+        popup.innerHTML = "框选失败：SpringBoot API 不可用";
+        console.error(err);
+      });
+  });
+
+  // ==============================
+  // 新增模式开关
+  // ==============================
+  function toggleAddMode() {
+    addMode = !addMode;
+
+    if (addMode) {
+      popup.innerHTML = "新增模式已开启：点击地图新增设备";
+    } else {
+      popup.innerHTML = "新增模式已关闭";
+    }
+  }
+
+  // ==============================
+  // 点击地图：新增设备 or 查看点位信息
+  // ==============================
+  map.on("singleclick", (evt) => {
+    const coordinate = evt.coordinate;
+    const lonLat = ol.proj.toLonLat(coordinate);
+
+    // 新增模式：点击地图新增设备
+    if (addMode) {
+      const name = prompt("请输入设备名称：", "New-Device");
+      if (!name) return;
+
+      const type = prompt("请输入设备类型(camera/lamp)：", "camera");
+      if (!type) return;
+
+      const status = 1;
+
+      const body = {
+        name: name,
+        type: type,
+        status: status,
+        lon: lonLat[0],
+        lat: lonLat[1]
+      };
+
+      fetch(`${SPRINGBOOT_API}/add`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      })
+        .then(res => res.text())
+        .then(msg => {
+          popup.innerHTML = `新增成功：${name} (${type})`;
+          loadAllDevices();
+        })
+        .catch(err => {
+          popup.innerHTML = "新增失败：SpringBoot API 不可用";
+          console.error(err);
+        });
+
+      return;
+    }
+
+    // 非新增模式：点击红点显示信息
+    let found = false;
+
+    map.forEachFeatureAtPixel(evt.pixel, (feature) => {
+      found = true;
+
+      const features = feature.get("features"); // cluster features
+      const real = features ? features[0] : feature;
+
+      popup.innerHTML = `
+        <b>设备信息</b><br/>
+        ID: ${real.get("id")}<br/>
+        名称: ${real.get("name")}<br/>
+        类型: ${real.get("type")}<br/>
+        状态: ${real.get("status")}
+      `;
+    });
+
+    if (!found) {
+      popup.innerHTML = "未点击到设备点位（Shift 框选查询 / 开启新增模式）";
+    }
+  });
+
+</script>
+
+</body>
+</html>

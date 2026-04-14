@@ -1,0 +1,29 @@
+version: "3.8"
+
+services:
+  postgis:
+    image: postgis/postgis:15-3.4
+    container_name: postgis
+    restart: always
+    environment:
+      POSTGRES_USER: gis
+      POSTGRES_PASSWORD: gis123
+      POSTGRES_DB: gisdb
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./postgis-data:/var/lib/postgresql/data
+
+  geoserver:
+    image: kartoza/geoserver:2.24.2
+    container_name: geoserver
+    restart: always
+    environment:
+      - GEOSERVER_ADMIN_USER=admin
+      - GEOSERVER_ADMIN_PASSWORD=geoserver
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./geoserver-data:/opt/geoserver/data_dir
+    depends_on:
+      - postgis

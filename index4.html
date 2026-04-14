@@ -1,0 +1,595 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <title>Enterprise GIS Platform (Track Replay)</title>
+
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/ol@latest/ol.css">
+
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; font-family: Arial, sans-serif; }
+    #map { width: 100%; height: 100%; }
+
+    .panel {
+      position: absolute;
+      top: 12px;
+      left: 12px;
+      width: 340px;
+      background: rgba(255, 255, 255, 0.97);
+      padding: 14px;
+      border-radius: 12px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+      font-size: 14px;
+    }
+
+    .panel h3 { margin: 0 0 10px 0; font-size: 16px; }
+    .row { margin-bottom: 10px; }
+    .row label { display: block; margin-bottom: 6px; font-weight: bold; }
+    .row input[type="range"] { width: 100%; }
+
+    .btn {
+      width: 100%;
+      padding: 9px;
+      border: none;
+      border-radius: 8px;
+      cursor: pointer;
+      margin-top: 8px;
+      font-size: 14px;
+    }
+
+    .btn-primary { background: #1677ff; color: white; }
+    .btn-primary:hover { background: #0958d9; }
+
+    .btn-danger { background: #ff4d4f; color: white; }
+    .btn-danger:hover { background: #cf1322; }
+
+    .btn-gray { background: #f0f0f0; color: #333; }
+    .btn-gray:hover { background: #d9d9d9; }
+
+    .popup {
+      position: absolute;
+      bottom: 12px;
+      left: 12px;
+      background: white;
+      padding: 12px;
+      border-radius: 12px;
+      border: 1px solid #ddd;
+      min-width: 300px;
+      font-size: 14px;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+      z-index: 999;
+    }
+
+    .hint { color: #666; font-size: 13px; margin-top: 4px; }
+    .small { font-size: 12px; color: #888; margin-top: 10px; }
+
+    /* 右键菜单 */
+    #contextMenu {
+      position: absolute;
+      display: none;
+      background: white;
+      border: 1px solid #ddd;
+      border-radius: 10px;
+      box-shadow: 0 4px 10px rgba(0,0,0,0.2);
+      z-index: 9999;
+      width: 140px;
+      font-size: 14px;
+      overflow: hidden;
+    }
+
+    #contextMenu div {
+      padding: 10px;
+      cursor: pointer;
+    }
+
+    #contextMenu div:hover {
+      background: #f5f5f5;
+    }
+
+    #btnDelete {
+      color: red;
+      border-top: 1px solid #eee;
+    }
+  </style>
+</head>
+
+<body>
+<div id="map"></div>
+
+<div class="panel">
+  <h3>GIS 平台（企业终极版）</h3>
+
+  <div class="row">
+    <label>
+      <input type="checkbox" id="chkWms" checked />
+      GeoServer WMS 图层
+    </label>
+  </div>
+
+  <div class="row">
+    <label>WMS 透明度</label>
+    <input type="range" id="opacity" min="0" max="1" step="0.1" value="1">
+  </div>
+
+  <div class="row">
+    <label>
+      <input type="checkbox" id="chkCluster" checked />
+      聚合显示（Cluster）
+    </label>
+  </div>
+
+  <button class="btn btn-primary" onclick="loadAllDevices()">加载全部设备</button>
+  <button class="btn btn-gray" onclick="clearDevices()">清空设备</button>
+  <button class="btn btn-danger" onclick="toggleAddMode()">新增设备模式（开/关）</button>
+
+  <hr/>
+
+  <h3 style="margin-top: 10px;">轨迹回放</h3>
+  <button class="btn btn-primary" onclick="loadTrack()">加载轨迹</button>
+  <button class="btn btn-gray" onclick="startReplay()">播放</button>
+  <button class="btn btn-gray" onclick="pauseReplay()">暂停</button>
+  <button class="btn btn-danger" onclick="resetReplay()">重置</button>
+
+  <div class="row">
+    <label>播放速度（ms）</label>
+    <input type="range" id="speed" min="200" max="2000" step="200" value="800">
+  </div>
+
+  <div class="small">
+    <p>操作说明：</p>
+    <p>Shift + 拖拽：框选查询</p>
+    <p>右键设备点：编辑/删除</p>
+    <p>轨迹回放：播放车辆移动</p>
+  </div>
+</div>
+
+<div id="popup" class="popup">提示：Shift 框选查询设备，或加载轨迹回放</div>
+
+<div id="contextMenu">
+  <div id="btnEdit">编辑设备</div>
+  <div id="btnDelete">删除设备</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/ol@latest/dist/ol.js"></script>
+
+<script>
+  const GEO_SERVER_WMS = "http://localhost:8080/geoserver/gis/wms";
+  const WMS_LAYER_NAME = "gis:device";
+  const SPRINGBOOT_API = "http://localhost:8088/api/device";
+  const TRACK_API = "http://localhost:8088/api/track/mock";
+
+  let addMode = false;
+  let selectedFeature = null;
+
+  let trackPoints = [];
+  let trackIndex = 0;
+  let timer = null;
+
+  const popup = document.getElementById("popup");
+  const contextMenu = document.getElementById("contextMenu");
+
+  // ==============================
+  // Base Layer
+  // ==============================
+  const osmLayer = new ol.layer.Tile({
+    source: new ol.source.OSM()
+  });
+
+  // ==============================
+  // WMS Layer
+  // ==============================
+  const wmsLayer = new ol.layer.Tile({
+    source: new ol.source.TileWMS({
+      url: GEO_SERVER_WMS,
+      params: { "LAYERS": WMS_LAYER_NAME, "TILED": true },
+      serverType: "geoserver",
+      transition: 0
+    })
+  });
+
+  // ==============================
+  // Device Layer
+  // ==============================
+  const vectorSource = new ol.source.Vector();
+
+  const clusterSource = new ol.source.Cluster({
+    distance: 40,
+    source: vectorSource
+  });
+
+  function clusterStyle(feature) {
+    const size = feature.get("features") ? feature.get("features").length : 1;
+
+    if (size === 1) {
+      return new ol.style.Style({
+        image: new ol.style.Circle({
+          radius: 7,
+          fill: new ol.style.Fill({ color: "#ff4d4f" }),
+          stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+        })
+      });
+    }
+
+    return new ol.style.Style({
+      image: new ol.style.Circle({
+        radius: 12,
+        fill: new ol.style.Fill({ color: "#1677ff" }),
+        stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+      }),
+      text: new ol.style.Text({
+        text: size.toString(),
+        fill: new ol.style.Fill({ color: "#ffffff" })
+      })
+    });
+  }
+
+  const deviceLayer = new ol.layer.Vector({
+    source: clusterSource,
+    style: clusterStyle
+  });
+
+  // ==============================
+  // Track Layer
+  // ==============================
+  const trackSource = new ol.source.Vector();
+
+  const trackLayer = new ol.layer.Vector({
+    source: trackSource,
+    style: new ol.style.Style({
+      stroke: new ol.style.Stroke({ color: "#00aa00", width: 3 })
+    })
+  });
+
+  // Moving Marker
+  const carFeature = new ol.Feature();
+  carFeature.setStyle(new ol.style.Style({
+    image: new ol.style.Circle({
+      radius: 8,
+      fill: new ol.style.Fill({ color: "#ff9900" }),
+      stroke: new ol.style.Stroke({ color: "#ffffff", width: 2 })
+    })
+  }));
+
+  // ==============================
+  // Map Init
+  // ==============================
+  const map = new ol.Map({
+    target: "map",
+    layers: [osmLayer, wmsLayer, deviceLayer, trackLayer],
+    view: new ol.View({
+      center: ol.proj.fromLonLat([139.7671, 35.6812]),
+      zoom: 12
+    })
+  });
+
+  // ==============================
+  // UI Bind
+  // ==============================
+  document.getElementById("chkWms").addEventListener("change", (e) => {
+    wmsLayer.setVisible(e.target.checked);
+  });
+
+  document.getElementById("opacity").addEventListener("input", (e) => {
+    wmsLayer.setOpacity(parseFloat(e.target.value));
+  });
+
+  document.getElementById("chkCluster").addEventListener("change", (e) => {
+    if (e.target.checked) {
+      deviceLayer.setSource(clusterSource);
+      popup.innerHTML = "已开启聚合显示";
+    } else {
+      deviceLayer.setSource(vectorSource);
+      popup.innerHTML = "已关闭聚合显示";
+    }
+  });
+
+  // ==============================
+  // Device Functions
+  // ==============================
+  function clearDevices() {
+    vectorSource.clear();
+    popup.innerHTML = "已清空设备";
+  }
+
+  function loadAllDevices() {
+    fetch(`${SPRINGBOOT_API}/list`)
+      .then(res => res.json())
+      .then(list => {
+        vectorSource.clear();
+
+        list.forEach(d => {
+          const f = new ol.Feature({
+            geometry: new ol.geom.Point(ol.proj.fromLonLat([d.lon, d.lat])),
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            status: d.status
+          });
+          vectorSource.addFeature(f);
+        });
+
+        popup.innerHTML = `设备加载成功：共 <b>${list.length}</b> 个`;
+      })
+      .catch(err => {
+        popup.innerHTML = "加载失败：SpringBoot API 不可用";
+        console.error(err);
+      });
+  }
+
+  function toggleAddMode() {
+    addMode = !addMode;
+    popup.innerHTML = addMode ? "<b>新增模式开启</b>：点击地图新增设备" : "新增模式关闭";
+  }
+
+  // ==============================
+  // DragBox bbox query
+  // ==============================
+  const dragBox = new ol.interaction.DragBox({
+    condition: ol.events.condition.shiftKeyOnly
+  });
+
+  map.addInteraction(dragBox);
+
+  dragBox.on("boxend", () => {
+    const extent = dragBox.getGeometry().getExtent();
+    const min = ol.proj.toLonLat([extent[0], extent[1]]);
+    const max = ol.proj.toLonLat([extent[2], extent[3]]);
+
+    const url = `${SPRINGBOOT_API}/bbox?minLon=${min[0]}&minLat=${min[1]}&maxLon=${max[0]}&maxLat=${max[1]}`;
+
+    fetch(url)
+      .then(res => res.json())
+      .then(list => {
+        vectorSource.clear();
+
+        list.forEach(d => {
+          const f = new ol.Feature({
+            geometry: new ol.geom.Point(ol.proj.fromLonLat([d.lon, d.lat])),
+            id: d.id,
+            name: d.name,
+            type: d.type,
+            status: d.status
+          });
+          vectorSource.addFeature(f);
+        });
+
+        popup.innerHTML = `框选查询到 <b>${list.length}</b> 个设备`;
+      });
+  });
+
+  // ==============================
+  // Right click menu
+  // ==============================
+  map.getViewport().addEventListener("contextmenu", function (evt) {
+    evt.preventDefault();
+    selectedFeature = null;
+
+    map.forEachFeatureAtPixel(map.getEventPixel(evt), function (feature) {
+      const features = feature.get("features");
+      selectedFeature = features ? features[0] : feature;
+    });
+
+    if (selectedFeature) {
+      contextMenu.style.left = evt.pageX + "px";
+      contextMenu.style.top = evt.pageY + "px";
+      contextMenu.style.display = "block";
+    } else {
+      contextMenu.style.display = "none";
+    }
+  });
+
+  map.on("click", () => {
+    contextMenu.style.display = "none";
+  });
+
+  document.getElementById("btnEdit").onclick = () => {
+    if (!selectedFeature) return;
+
+    const id = selectedFeature.get("id");
+    const oldName = selectedFeature.get("name");
+    const oldType = selectedFeature.get("type");
+    const oldStatus = selectedFeature.get("status");
+
+    const name = prompt("修改设备名称：", oldName);
+    if (!name) return;
+
+    const type = prompt("修改设备类型(camera/lamp)：", oldType);
+    if (!type) return;
+
+    const status = parseInt(prompt("修改状态(1启用/0停用)：", oldStatus));
+    if (isNaN(status)) return;
+
+    const coord = selectedFeature.getGeometry().getCoordinates();
+    const lonLat = ol.proj.toLonLat(coord);
+
+    fetch(`${SPRINGBOOT_API}/update`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: id,
+        name: name,
+        type: type,
+        status: status,
+        lon: lonLat[0],
+        lat: lonLat[1]
+      })
+    }).then(() => {
+      popup.innerHTML = "设备修改成功";
+      loadAllDevices();
+      contextMenu.style.display = "none";
+    });
+  };
+
+  document.getElementById("btnDelete").onclick = () => {
+    if (!selectedFeature) return;
+
+    const id = selectedFeature.get("id");
+    const name = selectedFeature.get("name");
+
+    if (!confirm(`确认删除设备：${name}?`)) return;
+
+    fetch(`${SPRINGBOOT_API}/delete/${id}`, { method: "DELETE" })
+      .then(() => {
+        popup.innerHTML = `删除成功：${name}`;
+        loadAllDevices();
+        contextMenu.style.display = "none";
+      });
+  };
+
+  // ==============================
+  // Single click: Add mode or show info
+  // ==============================
+  map.on("singleclick", (evt) => {
+    const coordinate = evt.coordinate;
+    const lonLat = ol.proj.toLonLat(coordinate);
+
+    if (addMode) {
+      const name = prompt("设备名称：", "New-Device");
+      if (!name) return;
+
+      const type = prompt("设备类型(camera/lamp)：", "camera");
+      if (!type) return;
+
+      fetch(`${SPRINGBOOT_API}/add`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: name,
+          type: type,
+          status: 1,
+          lon: lonLat[0],
+          lat: lonLat[1]
+        })
+      }).then(() => {
+        popup.innerHTML = `新增成功：${name}`;
+        loadAllDevices();
+      });
+
+      return;
+    }
+
+    map.forEachFeatureAtPixel(evt.pixel, (feature) => {
+      const features = feature.get("features");
+      const real = features ? features[0] : feature;
+
+      popup.innerHTML = `
+        <b>设备信息</b><br/>
+        ID: ${real.get("id")}<br/>
+        名称: ${real.get("name")}<br/>
+        类型: ${real.get("type")}<br/>
+        状态: ${real.get("status")}
+      `;
+    });
+  });
+
+  // ==============================
+  // Track Replay
+  // ==============================
+  function loadTrack() {
+    fetch(TRACK_API)
+      .then(res => res.json())
+      .then(list => {
+        trackPoints = list;
+        trackIndex = 0;
+        trackSource.clear();
+
+        if (trackPoints.length === 0) {
+          popup.innerHTML = "轨迹数据为空";
+          return;
+        }
+
+        // Draw Line
+        const coords = trackPoints.map(p => ol.proj.fromLonLat([p.lon, p.lat]));
+        const line = new ol.Feature({
+          geometry: new ol.geom.LineString(coords)
+        });
+
+        trackSource.addFeature(line);
+
+        // Add Car Feature
+        carFeature.setGeometry(new ol.geom.Point(coords[0]));
+        trackSource.addFeature(carFeature);
+
+        map.getView().animate({
+          center: coords[0],
+          zoom: 14,
+          duration: 800
+        });
+
+        popup.innerHTML = `轨迹加载成功：共 ${trackPoints.length} 个点`;
+      })
+      .catch(err => {
+        popup.innerHTML = "轨迹加载失败：Track API 不可用";
+        console.error(err);
+      });
+  }
+
+  function startReplay() {
+    if (trackPoints.length === 0) {
+      popup.innerHTML = "请先加载轨迹";
+      return;
+    }
+
+    if (timer) {
+      popup.innerHTML = "轨迹正在播放中...";
+      return;
+    }
+
+    const speed = parseInt(document.getElementById("speed").value);
+
+    timer = setInterval(() => {
+      if (trackIndex >= trackPoints.length) {
+        pauseReplay();
+        popup.innerHTML = "轨迹播放结束";
+        return;
+      }
+
+      const p = trackPoints[trackIndex];
+      const coord = ol.proj.fromLonLat([p.lon, p.lat]);
+
+      carFeature.setGeometry(new ol.geom.Point(coord));
+      map.getView().setCenter(coord);
+
+      popup.innerHTML = `
+        <b>轨迹回放中</b><br/>
+        当前点：${trackIndex + 1}/${trackPoints.length}<br/>
+        时间：${p.time}
+      `;
+
+      trackIndex++;
+    }, speed);
+
+    popup.innerHTML = "轨迹开始播放...";
+  }
+
+  function pauseReplay() {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+      popup.innerHTML = "轨迹已暂停";
+    }
+  }
+
+  function resetReplay() {
+    pauseReplay();
+    trackIndex = 0;
+
+    if (trackPoints.length > 0) {
+      const coord = ol.proj.fromLonLat([trackPoints[0].lon, trackPoints[0].lat]);
+      carFeature.setGeometry(new ol.geom.Point(coord));
+      map.getView().animate({ center: coord, zoom: 14, duration: 500 });
+      popup.innerHTML = "轨迹已重置";
+    } else {
+      popup.innerHTML = "暂无轨迹数据";
+    }
+  }
+
+  // ==============================
+  // Init load
+  // ==============================
+  loadAllDevices();
+</script>
+
+</body>
+</html>
